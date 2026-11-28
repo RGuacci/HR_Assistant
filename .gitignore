@@ -1,0 +1,12 @@
+# Ambiente virtuale
+.venv/
+
+# Variabili d'ambiente
+.env
+
+# File Python temporanei
+__pycache__/
+*.py[cod]
+
+# Configurazioni locali
+.vscode/
