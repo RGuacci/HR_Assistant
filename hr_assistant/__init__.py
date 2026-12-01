@@ -1,183 +1,76 @@
-import chainlit as cl
-import ollama
-import chromadb
-import os
-import uuid
-
 from dotenv import load_dotenv
-from chromadb.utils import embedding_functions
-
-
-# Fase 1: lettura e suddivisione dei CV
-
-documents_dir = "resumes"
-
-documents = []
-metadatas = []
-ids = []
-
-for filename in os.listdir(documents_dir):
-    if filename.endswith(".txt"):
-        file_path = os.path.join(documents_dir, filename)
-
-        with open(file_path, "r", encoding="utf-8") as file:
-            testo = file.read().replace("\n", ".")
-            chunks = testo.split("### ")
-
-            for chunk in chunks:
-                if chunk.strip():
-                    documents.append(chunk)
-                    metadatas.append({"source": filename})
-                    ids.append(str(uuid.uuid4()))
-
-print(documents, metadatas, ids)
-
-
-# Fase 2: creazione della collection Chroma
 
 load_dotenv()
 
-openai_key = os.getenv("OPENAI_API_KEY")
+import os
+import chainlit as cl
 
-openai_ef = embedding_functions.OpenAIEmbeddingFunction(
-    api_key=openai_key,
-    model_name="text-embedding-3-small"
-)
-
-chroma_client = chromadb.Client()
-
-collection = chroma_client.get_or_create_collection(
-    name="CVs",
-    embedding_function=openai_ef
-)
-
-collection.add(
-    documents=documents,
-    metadatas=metadatas,
-    ids=ids
-)
+from document_processor import DocumentProcessor
+from database import Database
+from config import Config
+from utils import LLMHelper
 
 
-# Fase 3: chatbot Chainlit
+# Process documents
+documents, metadatas, ids = DocumentProcessor.process_documents()
+
+# Initialize database and add documents
+db = Database()
+db.add_documents(documents, metadatas, ids)
+
 
 @cl.on_chat_start
-def on_chat_start():
+def start():
     cl.user_session.set(
         "messages",
         [
             {
                 "role": "system",
-                "content": (
-                    "Sei un assistente specializzato nel mondo HR. "
-                    "Rispondi in modo professionale e sintetico. "
-                    "Il tuo ruolo è individuare il candidato ideale "
-                    "rispetto alle richieste dell'utente."
-                )
+                "content": """
+                    Sei un assistente specializzato nel mondo HR, rispondi in modo professionale, sintetico e pragmatico.
+                    Il tuo ruolo è individuare il candidato ideale rispetto alle richieste dell'utente.
+                """,
             }
-        ]
+        ],
     )
 
 
 @cl.on_message
 async def handle_message(message: cl.Message):
     user_question = message.content
+    results = db.query(user_question)
 
-    results = collection.query(
-        query_texts=[user_question],
-        n_results=1
+    filename = results["metadatas"][0][0]["source"]
+    context_lines = DocumentProcessor.read_first_lines(
+        os.path.join(Config.DOCUMENTS_DIR, filename), 10
     )
 
-    # Se la ricerca non restituisce documenti, non possiamo proseguire.
-    if not results["documents"] or not results["documents"][0]:
-        await cl.Message(
-            content="Non ho trovato una corrispondenza."
-        ).send()
-        return
+    context = f"CONTESTO: nome file {results['metadatas'][0][0]['source']} ecco il paragrafo piu' significativo: {results['documents'][0][0]}"
 
-    source = results["metadatas"][0][0]["source"]
-    relevant_chunk = results["documents"][0][0]
+    candidate_name = await LLMHelper.get_candidate_name(context_lines)
 
-    def first_100_lines(file_path):
-        with open(file_path, "r", encoding="utf-8") as file:
-            lines = []
-
-            for i, line in enumerate(file):
-                if i >= 100:
-                    break
-
-                lines.append(line.strip())
-
-        return "\n".join(lines)
-
-    candidate_path = os.path.join(documents_dir, source)
-    candidate_text = first_100_lines(candidate_path)
-
-    # Chiediamo a Ollama di estrarre il nome dal CV.
-    name_response = ollama.chat(
-        model="qwen3:8b",
-        messages=[
-            {
-                "role": "system",
-                "content": (
-                    "Dato il testo di un CV, individua solo nome e cognome "
-                    "del candidato. Se non sono presenti, scrivi "
-                    "'Nome non trovato'."
-                )
-            },
-            {
-                "role": "user",
-                "content": candidate_text
-            }
-        ]
-    )
-
-    candidate_name = name_response["message"]["content"]
-
-    context = (
-        f"Nome file: {source}\n"
-        f"Nome candidato: {candidate_name}\n"
-        f"Paragrafo rilevante: {relevant_chunk}"
-    )
-
-    prompt = f"""
-Dato il seguente contesto:
-[[[{context}]]]
-
-Rispondi alla domanda dell'utente:
-[[[{user_question}]]]
-
-Indica il nome del file e il nome del candidato.
-Argomenta la scelta usando il contenuto del paragrafo.
-Se non trovi una corrispondenza, rispondi:
-"Non ho trovato una corrispondenza".
-"""
+    prompt = LLMHelper.create_prompt(context, user_question, candidate_name)
 
     messages = cl.user_session.get("messages", [])
     messages.append({"role": "user", "content": prompt})
 
-    response = cl.Message(content="")
-    await response.send()
+    response_message = cl.Message(content="")
+    await response_message.send()
 
     try:
-        stream = ollama.chat(
-            model="qwen3:8b",
-            messages=messages,
-            stream=True
-        )
+        stream = LLMHelper.chat(messages)
 
-        for token in stream:
-            await response.stream_token(token["message"]["content"])
+        for chunk in stream:
+            await response_message.stream_token(str(chunk.choices[0].delta.content))
 
-        messages.append({
-            "role": "assistant",
-            "content": response.content
-        })
-
-        await response.update()
+        messages.append({"role": "assistant", "content": response_message.content})
+        await response_message.update()
 
     except Exception as e:
-        error_message = f"Si è verificato un errore: {str(e)}"
+        error_message = f"An error occurred: {str(e)}"
         await cl.Message(content=error_message).send()
         print(error_message)
 
     cl.user_session.set("messages", messages)
+
+
