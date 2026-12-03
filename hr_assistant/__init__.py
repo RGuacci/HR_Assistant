@@ -12,12 +12,13 @@ from utils import LLMHelper
 
 
 # Process documents
-documents, metadatas, ids = DocumentProcessor.process_documents()
+# documents, metadatas, ids = DocumentProcessor.process_documents()
 
-# Initialize database and add documents
+
 db = Database()
-db.add_documents(documents, metadatas, ids)
 
+added, updated, removed = DocumentProcessor.process_documents(db)
+print(f"Document sync complete:{added} added, {updated} updated, {removed} removed")
 
 @cl.on_chat_start
 def start():
